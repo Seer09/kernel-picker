@@ -1,0 +1,4 @@
+op,variant,bytes_mib,reps,median_ms,p10_ms,p90_ms,gb_s,pct_ref
+write,grid-stride float4,256,30,2.3144,2.31319,2.31652,115.985,98.6661
+read,grid-stride float4,256,30,2.28352,2.28189,2.28558,117.553,100
+copy,grid-stride float4,256,30,4.91194,4.90718,4.91697,109.299,92.9787
