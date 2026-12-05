@@ -54,6 +54,11 @@ differ. It fails loudly rather than picking a toolchain it was not told about.
 Requirements: Windows 10/11, an NVIDIA GPU of `sm_75` or newer, CUDA 13.0, Visual
 Studio 2022 with the 14.44 toolset, CMake and Ninja (the copies bundled with VS work).
 
+There is deliberately no CI badge: the checks need a Windows toolchain and a CUDA GPU, so
+`check`/`qcheck`/`probe` are a local precondition that every number here was produced
+under, not a status light. A green badge from a CPU runner would say nothing about the
+only thing this repo claims.
+
 ## Use
 
 ```powershell
