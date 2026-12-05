@@ -1,0 +1,65 @@
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+
+// GGML block formats, reproduced bit-exactly so kernels can consume tensors
+// straight out of a GGUF file with no repacking.
+
+namespace kp {
+
+constexpr int QK_K = 256;  // Q4_K super-block: 256 weights
+constexpr int QK8 = 32;    // q8_0 / q8_1 block: 32 weights
+
+// Q4_K: 4.5 bits/weight. One fp16 super-scale, one fp16 super-min, eight 6-bit
+// scales and eight 6-bit mins packed into 12 bytes, and 256 4-bit quants.
+struct block_q4_K {
+  uint16_t d;      // fp16: super-block scale for the quantized scales
+  uint16_t dmin;   // fp16: super-block scale for the quantized mins
+  uint8_t scales[12];
+  uint8_t qs[128];
+};
+static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 bytes");
+
+// q8_1: used for the activation vector. `s` is the block's scaled sum, which
+// lets the matvec fold the Q4_K minimum term into a single multiply.
+struct block_q8_1 {
+  uint16_t d;  // fp16: scale
+  uint16_t s;  // fp16: d * sum(qs)
+  int8_t qs[32];
+};
+static_assert(sizeof(block_q8_1) == 36, "block_q8_1 must be 36 bytes");
+
+// IEEE-754 half -> float, written out so host reference code needs no CUDA.
+inline float HalfToFloat(uint16_t h) {
+  const uint32_t sign = (h >> 15) & 1u;
+  const uint32_t exp = (h >> 10) & 0x1Fu;
+  const uint32_t mant = h & 0x3FFu;
+  if (exp == 0) {
+    // zero and subnormals: value is mant * 2^-24, exact in fp32
+    const float v = static_cast<float>(mant) * 5.9604644775390625e-8f;
+    return sign ? -v : v;
+  }
+  const uint32_t bits = (sign << 31) |
+                        ((exp == 31) ? 0x7F800000u : ((exp + 112) << 23)) |
+                        (mant << 13);
+  float v = 0.0f;
+  std::memcpy(&v, &bits, 4);
+  return v;
+}
+
+// The 6-bit scale/min unpacking for Q4_K. Verbatim from the GGML layout:
+// scales 0..3 and mins 0..3 live in the low 6 bits; scales/mins 4..7 use the
+// high 2 bits of the first four bytes as their upper 2 bits.
+__host__ __device__ inline void GetScaleMinK4(int j, const uint8_t* q, uint8_t* d,
+                                              uint8_t* m) {
+  if (j < 4) {
+    *d = q[j] & 63;
+    *m = q[j + 4] & 63;
+  } else {
+    *d = static_cast<uint8_t>((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+    *m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+  }
+}
+
+}  // namespace kp

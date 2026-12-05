@@ -1,0 +1,20 @@
+{
+  "device": "NVIDIA GeForce GTX 1650",
+  "arch": "sm_75",
+  "source": "data/sweep.csv",
+  "picks": [
+    {"op": "attention_gqa", "shape": "h12/kv2/s512/d128", "variant": "split32", "median_ms": 0.0264, "pct_ceiling": 17.33},
+    {"op": "matvec_q4_k", "shape": "151936x1536", "variant": "warp_dp4a", "median_ms": 1.3402, "pct_ceiling": 83.76},
+    {"op": "matvec_q4_k", "shape": "1536x1536", "variant": "warp_dp4a", "median_ms": 0.0226, "pct_ceiling": 50.54},
+    {"op": "matvec_q4_k", "shape": "256x1536", "variant": "warp_dp4a", "median_ms": 0.0086, "pct_ceiling": 22.58},
+    {"op": "matvec_q4_k", "shape": "8960x1536", "variant": "warp_dp4a", "median_ms": 0.0840, "pct_ceiling": 78.84},
+    {"op": "qkv_rope", "shape": "q1536/kv256/k1536/d128", "variant": "fused", "median_ms": 0.0427, "pct_ceiling": 35.59},
+    {"op": "rmsnorm_q8_1", "shape": "1x1536", "variant": "vec4", "median_ms": 0.0103, "pct_ceiling": 1.16}
+  ],
+  "fallback": [
+    {"op": "attention_gqa", "variant": "split32"},
+    {"op": "matvec_q4_k", "variant": "warp_dp4a"},
+    {"op": "qkv_rope", "variant": "fused"},
+    {"op": "rmsnorm_q8_1", "variant": "vec4"}
+  ]
+}

@@ -48,6 +48,33 @@ __global__ void BenchCopyKernel(const float4* __restrict__ src,
   for (; i < n4; i += stride) dst[i] = __ldg(&src[i]);
 }
 
+// Balanced load+math kernel used only to drag the SM and memory clocks up to
+// their boosted state before the first measurement. 256 FMA per float4 read
+// puts it at the card's ridge point (32 flop/byte), so neither the ALUs nor
+// DRAM are idle.
+__global__ void RampKernel(const float4* __restrict__ src, float* __restrict__ sink,
+                           long long n4) {
+  long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+  float a0 = 1.0f, a1 = 1.0f, a2 = 1.0f, a3 = 1.0f;
+  for (; i < n4; i += stride) {
+    const float4 v = __ldg(&src[i]);
+#pragma unroll
+    for (int t = 0; t < 32; ++t) {
+      a0 = a0 * v.x + v.y;
+      a1 = a1 * v.z + v.w;
+      a2 = a2 * v.x + v.z;
+      a3 = a3 * v.w + v.y;
+      a0 = a0 * v.y + v.x;
+      a1 = a1 * v.w + v.z;
+      a2 = a2 * v.z + v.x;
+      a3 = a3 * v.y + v.w;
+    }
+  }
+  const float s = a0 + a1 + a2 + a3;
+  if (s == -1234.5f) sink[0] = s;
+}
+
 struct Row {
   const char* op;
   const char* variant;
@@ -73,6 +100,41 @@ L2Flusher::~L2Flusher() {
 
 void L2Flusher::Flush(cudaStream_t s) {
   FlushKernel<<<512, 256, 0, s>>>(reinterpret_cast<float4*>(buf_), n4_);
+}
+
+void RampClocks(int millis) {
+  // Why this exists: on this card an ALU-bound kernel run straight after an idle
+  // period measures ~25% slower than the same kernel once the clocks have
+  // boosted. The ramp is longer than any single op in the sweep, so it has to
+  // happen before the first timed region, not inside it.
+  const std::size_t bytes = 64 * kMiB;
+  const long long n4 = static_cast<long long>(bytes / sizeof(float4));
+  float4* buf = nullptr;
+  float* sink = nullptr;
+  KP_CHECK(cudaMalloc(reinterpret_cast<void**>(&buf), bytes));
+  KP_CHECK(cudaMalloc(reinterpret_cast<void**>(&sink), sizeof(float)));
+  KP_CHECK(cudaMemset(buf, 0, bytes));
+  int sms = 0;
+  KP_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+
+  cudaEvent_t t0 = nullptr, t1 = nullptr;
+  KP_CHECK(cudaEventCreate(&t0));
+  KP_CHECK(cudaEventCreate(&t1));
+  KP_CHECK(cudaEventRecord(t0, nullptr));
+  int launches = 0;
+  for (;;) {
+    RampKernel<<<sms * 8, 256>>>(buf, sink, n4);
+    ++launches;
+    KP_CHECK(cudaEventRecord(t1, nullptr));
+    KP_CHECK(cudaEventSynchronize(t1));
+    float ms = 0.0f;
+    KP_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+    if (ms >= static_cast<float>(millis) || launches > 20000) break;
+  }
+  KP_CHECK(cudaEventDestroy(t0));
+  KP_CHECK(cudaEventDestroy(t1));
+  KP_CHECK(cudaFree(buf));
+  KP_CHECK(cudaFree(sink));
 }
 
 double ReadJsonNumber(const char* path, const char* key) {

@@ -20,6 +20,12 @@ add_executable(kp
   src/device_props.cu
   src/bench.cu
   src/roofline.cu
+  src/ops_matvec.cu
+  src/ops_norm.cu
+  src/ops_attn.cu
+  src/ops_qkv.cu
+  src/registry.cu
+  src/profile.cu
 )
 
 target_include_directories(kp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
