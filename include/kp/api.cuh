@@ -2,6 +2,8 @@
 
 #include <cstddef>
 
+#include "kp/gemv.cuh"
+
 namespace kp {
 
 // ---- P0: introspection -------------------------------------------------
@@ -37,5 +39,10 @@ int RunSweep(const char* csv_path);
 // ---- P4: picker --------------------------------------------------------
 // Chooses the fastest measured variant per (op, shape) and writes a profile.
 int RunPick(const char* csv_path, const char* out_path);
+
+// ---- P5: end-to-end decode ---------------------------------------------
+// Loads a GGUF, runs a batch-1 token loop, and reports tok/s against the
+// measured bandwidth ceiling plus where the bytes went.
+int RunDecode(const char* model_path, int ctx, int steps, int warmup, int prefill);
 
 }  // namespace kp

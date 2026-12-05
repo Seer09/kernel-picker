@@ -21,12 +21,6 @@ namespace {
 // only in how well they saturate DRAM.
 // =======================================================================
 
-__host__ inline uint16_t FloatToHalfBits(float f) {
-  const __half h = __float2half(f);
-  uint16_t r = 0;
-  std::memcpy(&r, &h, 2);
-  return r;
-}
 
 // ---- variant 0: one thread per row, scalar, no coalescing -------------
 __global__ void MatvecQ4K_Scalar(const block_q4_K* __restrict__ w,

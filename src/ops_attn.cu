@@ -23,12 +23,7 @@ namespace {
 
 constexpr int kMaxPer = 8;  // head_dim / 32 must stay <= 8
 
-uint16_t QuantHalfBits(float f) {
-  const __half h = __float2half(f);
-  uint16_t r = 0;
-  std::memcpy(&r, &h, 2);
-  return r;
-}
+uint16_t QuantHalfBits(float f) { return FloatToHalfBits(f); }
 
 // PER is the number of head-dim elements per lane and must stay a compile-time
 // constant: with a runtime bound the accumulators fall out of registers into

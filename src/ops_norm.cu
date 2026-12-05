@@ -14,12 +14,7 @@
 namespace kp {
 namespace {
 
-__device__ __forceinline__ uint16_t F2H(float f) {
-  __half h = __float2half(f);
-  uint16_t r;
-  std::memcpy(&r, &h, 2);
-  return r;
-}
+__device__ __forceinline__ uint16_t F2H(float f) { return FloatToHalfBits(f); }
 
 // ---- activation quantization to q8_1 --------------------------------
 __global__ void QuantizeQ8_1Kernel(const float* __restrict__ x,

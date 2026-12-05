@@ -7,10 +7,10 @@ bandwidth you actually get.**
 Every kernel is reported as a fraction of the *measured* memory bandwidth of the card
 it runs on, not against a spec sheet.
 
-Status: **P0–P4 landed** — toolchain, calibrated roofline probe, measurement harness,
-eleven decode-kernel variants with an fp64 reference check, a sweep, and a picker that
-turns the sweep into a dispatch table. P5 (end-to-end GGUF decode) is next and needs a
-real model.
+Status: **P0–P5 landed** — toolchain, calibrated roofline probe, measurement harness,
+eleven decode-kernel variants with an fp64 reference check, a sweep, a picker that turns
+the sweep into a dispatch table, and a **complete GGUF decode loop** running Qwen2.5 and
+Llama-3.2 on real weights. No BLAS, no llama.cpp, no Python at runtime.
 
 ## Headline result on this card
 
@@ -54,6 +54,8 @@ See [TOOLCHAIN.md](TOOLCHAIN.md).
 .\build\kp.exe check              # every variant vs an fp64 reference
 .\build\kp.exe sweep              # time every variant at decode shapes -> data/sweep.csv
 .\build\kp.exe pick               # sweep -> dispatch table (data/profiles/sm_75.json)
+.\build\kp.exe qcheck             # every weight format vs an fp64 reference
+.\build\kp.exe decode --model M.gguf --ctx 512 --steps 256   # end-to-end tok/s
 ```
 
 Run `probe` before `sweep`: the sweep scores everything against the measured ceiling in
@@ -155,6 +157,126 @@ to the variant that wins most often for that op; for an op it has never seen it 
 the caller's conservative default. The profile carries the device name and arch, so a
 profile from another card cannot be silently applied.
 
+## End-to-end decode (P5)
+
+`kp decode` is a working batch-1 inference loop: GGUF v3 reader, F32/F16/Q8_0/Q4_K/Q6_K
+weights, Qwen2/Qwen2.5 and Llama-3.x tensor layouts, GQA, RoPE taken from metadata
+(NeoX half-split), RMSNorm, SwiGLU, tied or untied output head, fp16 KV cache,
+online-softmax attention split over 16 blocks, and argmax on the device so the token
+never round-trips to the host inside the loop. One binary, no cuBLAS, no llama.cpp.
+
+```powershell
+.\build\kp.exe decode --model D:\Projects\Models\Qwen2.5-1.5B-Instruct-Q4_K_M.gguf --ctx 512 --steps 256 --warmup 16
+```
+
+```
+[decode] 12.30 ms/token  (p10 12.06  p90 12.48)  =  81.3 tok/s
+[decode] 80.3 GB/s moved  =  68.4% of the 117.5 GB/s measured ceiling
+```
+
+256 timed steps after 16 warmup steps, `--ctx 512`, greedy from token 1:
+
+| model | quant | weights | moved/token | ms/token | tok/s | GB/s | of peak |
+|---|---|---|---|---|---|---|---|
+| Qwen2.5-0.5B-Instruct | Q8_0 | 638.7 MiB | 502.2 MiB | 6.32 | **158.2** | 83.6 | **71.2%** |
+| Qwen2.5-1.5B-Instruct | Q4_K_M | 934.7 MiB | 938.1 MiB | 12.30 | 81.3 | 80.3 | 68.4% |
+| Llama-3.2-1B-Instruct | Q4_K_M | 762.8 MiB | 767.1 MiB | 9.72 | 102.9 | 83.0 | 70.7% |
+| Qwen2.5-1.5B, depth 512 | Q4_K_M | 934.7 MiB | 950.3 MiB | 12.90 | 77.5 | 77.6 | 66.1% |
+
+`moved/token` is weights read plus the residual stream, activations and KV traffic —
+what the loop actually touches. It is smaller than the file for the 0.5B because that
+model carries both `token_embd.weight` and `output.weight` (138 MiB each) and only one is
+read per token. Starting at depth 512 costs 4.7% on the 1.5B, which is what the extra KV
+bytes say it should.
+
+### Against llama.cpp, same card, same files
+
+llama.cpp numbers are `llama-bench` `tg128` on these same GGUF files, reported by the
+card's owner (default build, no `-ngl`/`-c`). They are the target, not a straw man.
+
+| model | kp tok/s | llama.cpp tg128 | kp / llama.cpp | implied llama.cpp GB/s |
+|---|---|---|---|---|
+| Qwen2.5-0.5B Q8_0 | 158.2 | 151.2 | **1.05x** | 79.5 |
+| Qwen2.5-1.5B Q4_K_M | 81.3 | 86.4 | 0.94x | 85.0 |
+| Llama-3.2-1B Q4_K_M | 102.9 | 112.6 | 0.91x | 90.2 |
+
+The split is the interesting part: on **Q8_0 this loop is 5% faster than llama.cpp**, on
+the two K-quant files it is 6-9% slower. Q8_0 is the format whose row dot needs no
+super-block scale unpacking — one fp16 scale per 32 weights, straight `dp4a` — and kp
+already runs its largest instance at 97% of the measured ceiling. Q4_K/Q6_K is where
+llama.cpp's `vec_dot` and its q/k/v fusion earn their keep. That is the concrete gap left
+on the table, and it is worth ~4-6 GB/s of achieved bandwidth, not a rewrite.
+
+### Where the time goes (measured, not guessed)
+
+CUDA events around each group of kernels, one step of the 1.5B (`KP_BREAKDOWN=1`):
+
+| group | ms | % of step | MiB/token | achieved | of peak |
+|---|---|---|---|---|---|
+| ffn: gate + up + down | 7.948 | 58.3% | 668 | 88.1 GB/s | 75.0% |
+| lm_head + final norm + argmax | 1.683 | 12.3% | 183 | 113.8 GB/s | **96.8%** |
+| attention (KV read + softmax) | 1.222 | 9.0% | 1.1 | 0.9 GB/s | 0.8% |
+| attn q/k/v | 0.916 | 6.7% | 49 | 55.9 GB/s | 47.6% |
+| attn_output | 0.890 | 6.5% | 35 | 41.7 GB/s | 35.5% |
+| 2x RMSNorm + 2x quantise | 0.620 | 4.5% | 0.3 | — | — |
+| RoPE + KV append | 0.279 | 2.0% | 0.1 | — | — |
+| embedding row + launch gaps | 0.015 | 0.1% | — | — | — |
+
+Three things this table says that a tok/s number cannot:
+
+1. **The thesis survives end-to-end.** Op size predicts the fraction of peak all the way
+   up: 0.8% for a 1 MiB attention, 35% for 35 MiB, 75% for 668 MiB, 97% for the 183 MiB
+   lm_head. The model-level 68% is the byte-weighted average of that same curve, so the
+   "you need a bigger op" lever applies to a whole model and not only to a kernel.
+2. **Launch overhead is not the problem.** ~450 kernels per token (16 per layer), yet the
+   embedding row plus every inter-kernel gap on the step is **0.1%** of the wall clock:
+   the host runs ahead and the GPU never waits. A CUDA-graph replay of the step would buy
+   ~nothing here — worth measuring before writing one, which is why it was measured.
+3. **Attention is 9% of the clock and 0.1% of the bytes.** It is pure latency: an
+   online-softmax chain over 40 KV positions across 12 heads x 16 splits sits at ~1% of
+   peak, and no bandwidth trick touches it. What matters is shortening the *chain*, not
+   the bytes.
+
+### The bug that only fell out of the end-to-end check
+
+Per-op `qcheck` passed at 1e-6 while the whole model generated nonsense. Diffing the
+runner against an independent numpy forward pass, block by block, localised it: on this
+toolchain **every `__float2half*` intrinsic in device code returned a value with the
+mantissa truncated to 2 bits** — `0x19c2` (the correct fp16 of 0.0028120) came back as
+`0x1900`, and `-0.028412` came back as `-0.027344`. That is up to 13% error on every
+quantisation scale and every KV entry, smeared over 24 layers.
+
+The fix is a hand-written round-to-nearest-even converter (`FloatToHalfBits` in
+`include/kp/quant.cuh`), now the *only* fp32->fp16 path in the project, host and device,
+and it matches numpy bit for bit. After it: the 28 super-block scales come back hex for
+hex identical to the reference, and the greedy tokens match the reference for three
+consecutive steps (`14582, 220, 16`) with logits within 0.7%.
+
+Lesson recorded for whoever adds the next op: a per-op reference check cannot see a bug
+that lives in the *glue* between ops. The end-to-end numpy cross-check is part of the
+test suite now, not a debugging aid.
+
+### How the runner is checked
+
+- `kp qcheck` — every weight format against an fp64 reference: worst rel err **4.0e-06**.
+- In-run attention self-check — random q/K/V through the split-KV path vs an fp64 host
+  reference: worst rel err **9.6e-06** (1.5B), **1.4e-05** (0.5B), **2.3e-05** (Llama).
+- Independent numpy forward pass: 3/3 greedy tokens identical to kp.
+- The greedy loop is a *timing* benchmark, not a bit-comparison against llama.cpp. kp
+  keeps the residual stream in fp32 and quantises activations per 32-block, so its tokens
+  agree with the numpy reference; they are not required to agree with llama.cpp's own
+  rounding order.
+
+### Known gap: the q/k/v group
+
+`attn q/k/v` runs at 47.6% and `attn_output` at 35.5%, against 75-97% for the big
+matvecs, and together they are 13% of the step while moving 8.5% of the bytes. The 'k'
+and 'v' matvecs are only 128 rows on this model — 16 blocks of 8 warps, i.e. one block
+per SM, which cannot fill the card. llama.cpp fuses q/k/v into a single matvec launch.
+Doing the same here (one kernel, a row->tensor table, one activation read) is the next
+change to try, and the sweep already says what it should be worth: +6 points on 13% of
+the step.
+
 ## Roadmap
 
 | stage | content | state |
@@ -164,8 +286,10 @@ profile from another card cannot be silently applied.
 | P2 | calibrated probe: HBM, smem, fp32, fp16 `mma`, `dp4a` | done |
 | P3 | Tier-0 (sm_75) decode kernels, 11 variants | done |
 | P4 | picker: sweep -> dispatch table | done |
-| P5 | end-to-end GGUF decode with per-op bandwidth accounting | next |
-| P6 | `ncu` + SASS evidence, roofline plots, "where we lose and why" | |
+| P5 | end-to-end GGUF decode, 3 models, llama.cpp comparison, per-group accounting | done |
+| P6 | fuse q/k/v into one matvec launch (the measured 13%-of-step gap) | next |
+| P7 | `ncu` counters + roofline plots (`cuobjdump` res-usage is already used above) | |
+| P8 | a second profile from an `sm_86`/`sm_89` card, to show the picker re-picking | |
 
 ## Out of scope
 

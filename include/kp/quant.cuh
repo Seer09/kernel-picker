@@ -31,7 +31,7 @@ struct block_q8_1 {
 static_assert(sizeof(block_q8_1) == 36, "block_q8_1 must be 36 bytes");
 
 // IEEE-754 half -> float, written out so host reference code needs no CUDA.
-inline float HalfToFloat(uint16_t h) {
+__host__ __device__ inline float HalfToFloat(uint16_t h) {
   const uint32_t sign = (h >> 15) & 1u;
   const uint32_t exp = (h >> 10) & 0x1Fu;
   const uint32_t mant = h & 0x3FFu;
@@ -46,6 +46,34 @@ inline float HalfToFloat(uint16_t h) {
   float v = 0.0f;
   std::memcpy(&v, &bits, 4);
   return v;
+}
+
+// float -> IEEE-754 binary16 bits, round-to-nearest-even. Written out so the
+// device kernels and the host reference produce bit-identical scales without
+// depending on cuda_fp16.h conversions.
+__host__ __device__ inline std::uint16_t FloatToHalfBits(float v) {
+  std::uint32_t x;
+  std::memcpy(&x, &v, 4);
+  const std::uint32_t sign = (x >> 16) & 0x8000u;
+  const std::uint32_t exp32 = (x >> 23) & 0xFFu;
+  const std::uint32_t mant32 = x & 0x7FFFFFu;
+  if (exp32 == 0xFFu) return static_cast<std::uint16_t>(sign | 0x7C00u);
+  const std::int32_t e = static_cast<std::int32_t>(exp32) - 112;
+  if (e >= 31) return static_cast<std::uint16_t>(sign | 0x7C00u);
+  if (e <= 0) {
+    if (e < -10) return static_cast<std::uint16_t>(sign);
+    const std::uint32_t m0 = mant32 | 0x800000u;
+    const int shift = 14 - e;
+    std::uint32_t m = m0 >> shift;
+    const std::uint32_t rem = m0 & ((1u << shift) - 1u);
+    const std::uint32_t half = 1u << (shift - 1);
+    if (rem > half || (rem == half && (m & 1u) != 0u)) ++m;
+    return static_cast<std::uint16_t>(sign | m);
+  }
+  std::uint32_t m = mant32 >> 13;
+  const std::uint32_t rem = mant32 & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && (m & 1u) != 0u)) ++m;
+  return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(e) << 10) | m);
 }
 
 // The 6-bit scale/min unpacking for Q4_K. Verbatim from the GGML layout:

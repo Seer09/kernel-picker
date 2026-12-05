@@ -26,6 +26,9 @@ add_executable(kp
   src/ops_qkv.cu
   src/registry.cu
   src/profile.cu
+  src/gguf.cu
+  src/gemv.cu
+  src/decode.cu
 )
 
 target_include_directories(kp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
