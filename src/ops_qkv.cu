@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "kp/ops.cuh"
 #include "kp/bench.cuh"
 #include "kp/q4k.cuh"

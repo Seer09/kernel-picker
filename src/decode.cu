@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "kp/api.cuh"
 #include "kp/common.cuh"
 #include "kp/gemv.cuh"

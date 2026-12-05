@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "kp/gemv.cuh"
 #include "kp/kquant.cuh"
 

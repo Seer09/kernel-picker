@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 [CmdletBinding()]
 param(
     [string]$VcVars = 'D:\VisualStudio\VC\Auxiliary\Build\vcvars64.bat',

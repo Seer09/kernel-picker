@@ -44,25 +44,37 @@ function of how many bytes the op moves. That is the point of the method below.
 
 `build.ps1` pins the MSVC toolset to **14.44**. This is not optional: CUDA 13.0
 hard-errors on `_MSC_VER >= 1950`, which is what the default 14.51 toolset reports.
-A from-scratch `-Clean` build on that combination is warning-free (nvcc and MSVC), which
-is what the last commit before P6 was for.
+A from-scratch `-Clean` build on that combination is warning-free (nvcc and MSVC).
 See [TOOLCHAIN.md](TOOLCHAIN.md).
+
+The script defaults to the Visual Studio and CUDA installation on the machine it was
+written on, and takes `-VcVars`, `-VcVer`, `-Cmake`, `-Ninja` and `-Arch` when yours
+differ. It fails loudly rather than picking a toolchain it was not told about.
+
+Requirements: Windows 10/11, an NVIDIA GPU of `sm_75` or newer, CUDA 13.0, Visual
+Studio 2022 with the 14.44 toolset, CMake and Ninja (the copies bundled with VS work).
 
 ## Use
 
 ```powershell
-.\build\kp.exe props              # device properties + analytic ceilings
+.\build\kp.exe props              # device attributes + analytic ceilings
+.\build\kp.exe smoke              # streaming-copy sanity check
 .\build\kp.exe probe              # measure the real ceilings -> data/roofline.json
 .\build\kp.exe bench              # validate the harness -> data/harness.csv
-.\build\kp.exe check              # every variant vs an fp64 reference
+.\build\kp.exe check              # every kernel variant vs an fp64 reference
 .\build\kp.exe sweep              # time every variant at decode shapes -> data/sweep.csv
 .\build\kp.exe pick               # sweep -> dispatch table (data/profiles/sm_75.json)
-.\build\kp.exe qcheck             # every weight format vs an fp64 reference
-.\build\kp.exe decode --model M.gguf --ctx 512 --steps 256   # end-to-end tok/s
+.\build\kp.exe info model.gguf    # tensor inventory and per-type byte share
+.\build\kp.exe qcheck             # every quantised matvec vs an fp64 reference
+.\build\kp.exe decode --model model.gguf --ctx 512 --steps 256   # end-to-end tok/s
 ```
 
 Run `probe` before `sweep`: the sweep scores everything against the measured ceiling in
-`data/roofline.json` and refuses to run without it.
+`data/roofline.json` and refuses to run without it. `kp --help` lists the commands.
+
+**No weights are shipped.** `--model` takes any GGUF with Qwen2/Qwen2.5 or Llama-3.x
+tensors and F32/F16/Q8_0/Q4_K/Q6_K weights, so bring your own file and a GPU that has
+room for it plus the KV cache.
 
 ## Method (non-negotiable)
 
@@ -169,7 +181,7 @@ online-softmax attention split over 16 blocks, and argmax on the device so the t
 never round-trips to the host inside the loop. One binary, no cuBLAS, no llama.cpp.
 
 ```powershell
-.\build\kp.exe decode --model D:\Projects\Models\Qwen2.5-1.5B-Instruct-Q4_K_M.gguf --ctx 512 --steps 256 --warmup 16
+.\build\kp.exe decode --model .\models\Qwen2.5-1.5B-Instruct-Q4_K_M.gguf --ctx 512 --steps 256 --warmup 16
 ```
 
 ```
@@ -397,8 +409,8 @@ Two consequences, both now built into the tool:
 | P3 | Tier-0 (sm_75) decode kernels, 11 variants | done |
 | P4 | picker: sweep -> dispatch table | done |
 | P5 | end-to-end GGUF decode, 3 models, llama.cpp comparison, per-group accounting | done |
-| P6 | fuse q/k/v + gate/up into single launches; grid-stride rows; paired A/B harness | done |
-| P7 | split-K for `attn_output` and a fused norm+matvec, both measured with `--ab` | next |
+| P6 | fuse q/k/v + gate/up into single launches; paired A/B harness; persistent grid tried, rejected | done |
+| P7 | split-K for `attn_output`; fuse silu into the quantise; both via the paired A/B | next |
 | P8 | `ncu` counters + roofline plots (`cuobjdump` res-usage is already used above) | |
 | P9 | a second profile from an `sm_86`/`sm_89` card, to show the picker re-picking | |
 
@@ -406,3 +418,12 @@ Two consequences, both now built into the tool:
 
 Prefill / compute-bound wins on Turing, models exceeding VRAM, multi-GPU, and anything
 requiring cuDNN or CUDA PyTorch interop. `docs/` is a private, git-ignored scratch area.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE). Use it, fork it, ship it inside a product; keep the
+notice and the patent grant.
+
+The GGUF reader and the Q4_K/Q6_K/Q8_0 block layouts follow the format that ggml defines,
+so files produced by that ecosystem load here unmodified. No code is shared with it, and
+`llama.cpp`/`ggml` are their authors' work: this project is not affiliated with them.
