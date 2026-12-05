@@ -238,10 +238,11 @@ Three things this table says that a tok/s number cannot:
    embedding row plus every inter-kernel gap on the step is **0.1%** of the wall clock:
    the host runs ahead and the GPU never waits. A CUDA-graph replay of the step would buy
    ~nothing here — worth measuring before writing one, which is why it was measured.
-3. **Attention is 7% of the clock and 0.1% of the bytes.** It is pure latency: an
-   online-softmax chain over 40 KV positions across 12 heads x 16 splits sits at ~1% of
-   peak, and no bandwidth trick touches it. Splitting the KV range less aggressively at
-   shallow depth was worth only 0.6%, which is the point — the bytes were never the cost.
+3. **Attention is 7% of the clock and 0.1% of the bytes.** It is pure latency: the
+   online-softmax chain over ~40 KV positions x 12 heads, split up to 16 ways, sits at
+   ~1% of peak, and no bandwidth trick touches it. Splitting the KV range less
+   aggressively at shallow depth bought only 0.6% — which is the point: the bytes were
+   never the cost, so the fix has to shorten the dependency chain.
 
 ### The bug that only fell out of the end-to-end check
 
