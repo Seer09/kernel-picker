@@ -629,6 +629,15 @@ int RunDecode(const char* model_path, int ctx, int steps, int warmup, int prefil
     if (brk_now) cudaEventRecord(bev[k], nullptr);
   };
 
+  // Paired A/B: alternate the fused and split launches from one token to the next inside a
+  // single process. A cross-process comparison cannot resolve a 1-2% effect here -- the SM
+  // clock wanders between roughly 1.4 and 1.9 GHz with chassis temperature, which moves a
+  // whole-model time by up to 9% -- so the only comparable pair is one that runs in the
+  // same state. The A side is always the shipped fused path; KP_AB picks which groups the
+  // B side splits: 1 = all, 2 = only gate/up, 3 = only q/k/v.
+  const char* ab_env = std::getenv("KP_AB");
+  const int ab = ab_env != nullptr ? std::atoi(ab_env) : 0;
+  int nofuse = 0;  // B side of the A/B: 1 = split q/k/v, 2 = split gate/up, 3 = both
   auto step = [&](int pos) {
     EmbedRowKernel<<<1, 256>>>(static_cast<const std::uint8_t*>(r.embed.d), embed_rb,
                                r.embed.type, hid, tokd, x);
@@ -649,19 +658,25 @@ int RunDecode(const char* model_path, int ctx, int steps, int warmup, int prefil
       a.M = r.wq[L].M;
       a.bias = r.bq[L];
       a.y = qv;
-      LaunchGemv(a, nullptr);
-      a.w = r.wk[L].d;
-      a.type = r.wk[L].type;
-      a.M = r.wk[L].M;
-      a.bias = r.bk[L];
-      a.y = kv;
-      LaunchGemv(a, nullptr);
-      a.w = r.wv[L].d;
-      a.type = r.wv[L].type;
-      a.M = r.wv[L].M;
-      a.bias = r.bv[L];
-      a.y = vv;
-      LaunchGemv(a, nullptr);
+      GemvArgs ak = a;
+      ak.w = r.wk[L].d;
+      ak.type = r.wk[L].type;
+      ak.M = r.wk[L].M;
+      ak.bias = r.bk[L];
+      ak.y = kv;
+      GemvArgs av = a;
+      av.w = r.wv[L].d;
+      av.type = r.wv[L].type;
+      av.M = r.wv[L].M;
+      av.bias = r.bv[L];
+      av.y = vv;
+      if (nofuse & 1) {
+        LaunchGemv(a, nullptr);
+        LaunchGemv(ak, nullptr);
+        LaunchGemv(av, nullptr);
+      } else {
+        LaunchGemv3(a, ak, av, nullptr);
+      }
       mark(b + 2);
       RopeDecodeKernel<<<rope_grid, 128>>>(qv, kv, pos, r.n_heads, r.n_kv, hd, r.theta);
       std::uint16_t* kc = kvk + kv_layer * L;
@@ -692,12 +707,21 @@ int RunDecode(const char* model_path, int ctx, int steps, int warmup, int prefil
       a.type = r.wgate[L].type;
       a.M = r.wgate[L].M;
       a.y = gv;
-      LaunchGemv(a, nullptr);
-      a.w = r.wup[L].d;
-      a.type = r.wup[L].type;
-      a.M = r.wup[L].M;
-      a.y = uv;
-      LaunchGemv(a, nullptr);
+      {
+        GemvArgs gu = a;
+        gu.w = r.wup[L].d;
+        gu.type = r.wup[L].type;
+        gu.M = r.wup[L].M;
+        gu.y = uv;
+        GemvArgs pad = a;  // third slot unused: M = 0 keeps its rows out of the grid
+        pad.M = 0;
+        if (nofuse & 2) {
+          LaunchGemv(a, nullptr);
+          LaunchGemv(gu, nullptr);
+        } else {
+          LaunchGemv3(a, gu, pad, nullptr);
+        }
+      }
       SiluMulKernel<<<silu_blocks, 256>>>(gv, uv, act, ff);
       LaunchQuantize(act, actq, ff, nullptr);
       a.w = r.wdown[L].d;
@@ -758,6 +782,9 @@ int RunDecode(const char* model_path, int ctx, int steps, int warmup, int prefil
     cudaEventCreate(&e0[i]);
     cudaEventCreate(&e1[i]);
     brk_now = brk && (i == steps - 1);
+    // The two halves of the comparison alternate token by token, so they share one thermal
+    // state. This is the only way to compare variants on this card.
+    nofuse = (ab != 0 && ((i & 1) != 0)) ? ab : 0;
     cudaEventRecord(e0[i]);
     step(prof + i);
     brk_now = false;
@@ -782,6 +809,22 @@ int RunDecode(const char* model_path, int ctx, int steps, int warmup, int prefil
   std::printf("[decode] depth %d..%d  splits up to %d  warmup %d  steps %d\n", prefill,
               prof + steps - 1, kSplit, std::max(1, warmup), steps);
   std::printf("[decode] %.2f ms/token  (p10 %.2f  p90 %.2f)  =  %.1f tok/s\n", med, p10, p90, tps);
+  if (ab) {
+    std::vector<float> va, vb;
+    for (int i = 0; i < steps; ++i) ((i & 1) != 0 ? vb : va).push_back(ms[i]);
+    int wins = 0;
+    int pairs = 0;
+    for (int i = 0; i + 1 < steps; i += 2) {
+      ++pairs;
+      if (ms[i] < ms[i + 1]) ++wins;
+    }
+    if (va.empty() || vb.empty()) return 1;
+    const double ma = Median(va);
+    const double mb = Median(vb);
+    std::printf("[decode] paired A/B (%s)  %d steps each: A %.3f ms  B %.3f ms  =  A is %+.2f%%  (A faster in %d/%d pairs)\n",
+                ab == 2 ? "gate/up fused vs split" : (ab == 3 ? "q/k/v fused vs split" : "all fused vs all split"),
+                static_cast<int>(va.size()), ma, mb, 100.0 * (ma / mb - 1.0), wins, pairs);
+  }
   if (steps >= 64) {
     const int w = 16;
     std::vector<float> f0(ms.begin(), ms.begin() + w), f1(ms.end() - w, ms.end());

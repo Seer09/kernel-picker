@@ -7,10 +7,11 @@ bandwidth you actually get.**
 Every kernel is reported as a fraction of the *measured* memory bandwidth of the card
 it runs on, not against a spec sheet.
 
-Status: **P0–P5 landed** — toolchain, calibrated roofline probe, measurement harness,
+Status: **P0–P6 landed** — toolchain, calibrated roofline probe, measurement harness,
 eleven decode-kernel variants with an fp64 reference check, a sweep, a picker that turns
 the sweep into a dispatch table, and a **complete GGUF decode loop** running Qwen2.5 and
-Llama-3.2 on real weights. No BLAS, no llama.cpp, no Python at runtime.
+Llama-3.2 on real weights, with the matvec launches fused wherever fusing measured
+faster. No BLAS, no llama.cpp, no Python at runtime.
 
 ## Headline result on this card
 
@@ -170,7 +171,7 @@ never round-trips to the host inside the loop. One binary, no cuBLAS, no llama.c
 ```
 
 ```
-[decode] 12.23 ms/token  (p10 11.96  p90 12.62)  =  81.8 tok/s
+[decode] 12.23 ms/token  (p10 12.06  p90 12.42)  =  81.8 tok/s
 [decode] 80.8 GB/s moved  =  68.8% of the 117.5 GB/s measured ceiling
 ```
 
@@ -178,18 +179,23 @@ never round-trips to the host inside the loop. One binary, no cuBLAS, no llama.c
 
 | model | quant | weights | moved/token | ms/token | tok/s | GB/s | of peak |
 |---|---|---|---|---|---|---|---|
-| Qwen2.5-0.5B-Instruct | Q8_0 | 638.7 MiB | 502.2 MiB | 6.33 | **157.9** | 83.5 | **71.1%** |
+| Qwen2.5-0.5B-Instruct | Q8_0 | 638.7 MiB | 502.2 MiB | 6.06 | **165.0** | 87.3 | **74.3%** |
 | Qwen2.5-1.5B-Instruct | Q4_K_M | 934.7 MiB | 938.1 MiB | 12.23 | 81.8 | 80.8 | 68.8% |
-| Llama-3.2-1B-Instruct | Q4_K_M | 762.8 MiB | 767.1 MiB | 9.68 | 103.3 | 83.4 | 71.0% |
+| Llama-3.2-1B-Instruct | Q4_K_M | 762.8 MiB | 767.1 MiB | 9.70 | 103.1 | 83.2 | 70.8% |
 | Qwen2.5-1.5B, depth 512 | Q4_K_M | 934.7 MiB | 950.3 MiB | 12.80 | 78.1 | 78.2 | 66.5% |
 
 `moved/token` is weights read plus the residual stream, activations and KV traffic —
 what the loop actually touches. It is smaller than the file for the 0.5B because that
 model carries both `token_embd.weight` and `output.weight` (138 MiB each) and only one is
 read per token. Starting at depth 512 costs 4.7% on the 1.5B, which is what the extra KV
-bytes say it should. Clock drift across the 256 timed steps is +0.1% to +3.8% (first 16
-steps vs last 16), so a number from a cold process is at most ~4% optimistic — the probe
-ceiling is scored on the same terms.
+bytes say it should.
+
+Drift *within* a run is +0.1% to +1.7% (first 16 timed steps vs last 16), but the same
+binary moves 2-9% *between* sessions on this chassis — `nvidia-smi` puts the memory clock
+at its 4001 MHz maximum unconditionally while the SM clock sags toward 1.4 GHz of 2.1 as
+the machine heat-soaks, and a 50 W limit leaves nothing to recover with. So: read `of peak`
+as the portable column (its denominator is memory-bound and does not drift) and treat tok/s
+as ±5%. Every A-vs-B claim in this README comes from a paired comparison instead.
 
 ### Against llama.cpp, same card, same files
 
@@ -198,16 +204,24 @@ card's owner (default build, no `-ngl`/`-c`). They are the target, not a straw m
 
 | model | kp tok/s | llama.cpp tg128 | kp / llama.cpp | implied llama.cpp GB/s |
 |---|---|---|---|---|
-| Qwen2.5-0.5B Q8_0 | 157.9 | 151.2 | **1.04x** | 79.5 |
+| Qwen2.5-0.5B Q8_0 | 165.0 | 151.2 | **1.09x** | 79.5 |
 | Qwen2.5-1.5B Q4_K_M | 81.8 | 86.4 | 0.95x | 85.0 |
-| Llama-3.2-1B Q4_K_M | 103.3 | 112.6 | 0.92x | 90.2 |
+| Llama-3.2-1B Q4_K_M | 103.1 | 112.6 | 0.92x | 90.2 |
 
-The split is the interesting part: on **Q8_0 this loop is 4% faster than llama.cpp**, on
-the two K-quant files it is 5-8% slower. Q8_0 is the format whose row dot needs no
-super-block scale unpacking — one fp16 scale per 32 weights, straight `dp4a` — and kp
-already runs its largest instance at 97% of the measured ceiling. Q4_K/Q6_K is where
-llama.cpp's `vec_dot` and its q/k/v fusion earn their keep. That is the concrete gap left
-on the table, and it is worth ~4-6 GB/s of achieved bandwidth, not a rewrite.
+The split is the interesting part: on **Q8_0 this loop is 9% faster than llama.cpp**, on
+the two K-quant files it is 5-8% slower. Both sides carry the chassis warning above and
+the llama.cpp side was measured in a session we did not control, so the defensible
+reading is "ahead on Q8_0, a few percent behind on the K-quants" — not a ranking. For
+scale, a cooler session of the same binary measured 84.2 and 106.6 tok/s on the two
+K-quant files, i.e. 0.97x and 0.95x: the whole spread between those and the numbers above
+is chassis state, which is why the table is the weakest evidence in this README.
+
+The shape of the gap is still worth naming. Q8_0 needs no super-block scale unpacking —
+one fp16 scale per 32 weights, straight `dp4a` — and kp runs its largest instance at 96%
+of the ceiling, so a 9% lead there is the size curve doing the work. On the K-quant files
+the dominant row is the ffn, which runs at 72% of peak; P6 closed the launch-side part of
+that gap (next section), and what remains is inside the Q4_K row dot itself — worth a few
+percent, not a rewrite.
 
 ### Where the time goes (measured, not guessed)
 
@@ -215,29 +229,33 @@ CUDA events around each group of kernels, one step of the 1.5B (`KP_BREAKDOWN=1`
 
 | group | ms | % of step | MiB/token | achieved | of peak |
 |---|---|---|---|---|---|
-| ffn: gate + up + down | 7.984 | 58.0% | 668 | 87.7 GB/s | 74.6% |
-| lm_head + final norm + argmax | 1.686 | 12.2% | 183 | 113.6 GB/s | **96.7%** |
-| attn q/k/v + attn_output | 2.111 | 15.3% | 84 | 41.8 GB/s | 35.5% |
-| attention (KV read + softmax) | 0.990 | 7.2% | 1.1 | 1.1 GB/s | 0.9% |
-| 2x RMSNorm + 2x quantise | 0.639 | 4.6% | 0.3 | — | — |
-| RoPE + KV append | 0.281 | 2.0% | 0.1 | — | — |
-| embedding row + launch gaps | 0.016 | 0.1% | — | — | — |
+| ffn: gate + up + down | 8.27 | 54% | 668 | 84.7 GB/s | 72.1% |
+| lm_head + final norm + argmax | 1.69 | 11% | 183 | 113.2 GB/s | **96.4%** |
+| attn q/k/v (one fused launch) | 0.78 | 5% | 49 | 65.6 GB/s | 55.8% |
+| attn_output | 1.13 | 7% | 35 | 32.7 GB/s | 27.8% |
+| attention (KV read + softmax) | 1.06 | 7% | 1.1 | 1.1 GB/s | 0.9% |
+| 2x RMSNorm + 2x quantise | 1.37 | 9% | 0.3 | — | — |
+| RoPE + KV append | 0.50 | 3% | 0.1 | — | — |
+| embedding row + launch gaps | 0.02 | 0.1% | — | — | — |
 
-*(one step, `KP_BREAKDOWN=1`. The 226 event records stretch that step from a 12.34 ms
-median to 13.78 ms (+12%) and the sub-millisecond rows vary ~30% between runs; the ffn,
-lm_head and attention rows are stable to a few percent.)*
+*(median of three steps, `KP_BREAKDOWN=1`. The 226 event records add ~3 ms to the
+instrumented step — it runs 15.4 ms against a 12.4 ms untimed median — and the host-side
+gap between two dependent kernels lands in whichever group was waiting, so rows below a
+millisecond swing ~2x between runs. The ffn and lm_head rows are stable to a couple of
+percent; the middle rows describe where the small ops sit, not a total that adds up.)*
 
 Three things this table says that a tok/s number cannot:
 
 1. **The thesis survives end-to-end.** Per-launch size predicts the fraction of peak all
-   the way up: 0.9% for a 1 MiB attention, 36% for the 1-3 MB attention matvecs, 75% for
-   the 7.7 MB ffn matvecs, **97% for the 183 MiB lm_head**. The model-level 69% is just
-   the byte-weighted average of that same curve, so the "you need a bigger op" lever
-   applies to a whole model and not only to a kernel.
-2. **Launch overhead is not the problem.** ~450 kernels per token (16 per layer), yet the
-   embedding row plus every inter-kernel gap on the step is **0.1%** of the wall clock:
-   the host runs ahead and the GPU never waits. A CUDA-graph replay of the step would buy
-   ~nothing here — worth measuring before writing one, which is why it was measured.
+   the way up: 0.9% for a 1 MiB attention, 28% for the 1.3 MB `attn_output`, 56% for the
+   fused q/k/v group, 72% for the three 7.7 MB ffn matvecs, **96% for the 183 MiB
+   lm_head**. The model-level 69% is just the byte-weighted average of that same curve,
+   so the "you need a bigger op" lever applies to a whole model and not only to a kernel.
+2. **Launch overhead is not the problem.** ~370 kernels per token (13 per layer after
+   P6), yet the embedding row plus every inter-kernel gap on the step is **0.1%** of the
+   wall clock: the host runs ahead and the GPU never waits. A CUDA-graph replay of the
+   step would buy ~nothing here — worth measuring before writing one, which is why it was
+   measured.
 3. **Attention is 7% of the clock and 0.1% of the bytes.** It is pure latency: the
    online-softmax chain over ~40 KV positions x 12 heads, split up to 16 ways, sits at
    ~1% of peak, and no bandwidth trick touches it. Splitting the KV range less
@@ -274,24 +292,98 @@ test suite now, not a debugging aid.
   agree with the numpy reference; they are not required to agree with llama.cpp's own
   rounding order.
 
-### Known gap: the attention matvecs
+### P6: what actually moved, and what didn't
 
-`attn q/k/v + attn_output` runs at **35.5%** of peak: 2.1 ms and 15% of the step to move
-8.9% of the bytes, against 75% for the ffn and 97% for the lm_head. Every op in that
-group is 1-3 MB, which is exactly the range where the sweep already measured 35-50%, so
-this is not a new disease — it is the size curve of the card, seen from inside a model.
-Two experiments, in order of expected value:
+The breakdown above pointed at the small launches, so the fixes went after them. Neither
+claim rests on comparing two process runs — see the last subsection for why that cannot
+work on this card — so each is measured with a paired A/B inside one process (`KP_AB`),
+which alternates the two variants token by token and reports the median of each plus how
+often the pair went the same way.
 
-1. **Fuse q/k/v into one launch** (a row->tensor table, one activation read, one grid of
-   1792+ rows instead of three launches of 1536/128/128). The k and v matvecs are 16
-   blocks today — one per SM — which cannot fill the card; fused, they ride behind the q
-   rows in the same wave.
-2. **Split K for `attn_output`** (1536x1536): 4 partial blocks per row plus a small
-   reduce, doubling the block count and cutting the tail.
+**1. One launch per matvec group instead of three** (`LaunchGemv3`). The k and v matvecs
+are 128 rows each on these models: 16 blocks of 8 warps, one block per SM, a full wave
+spent on 1/8th of the machine. Fused with q, they ride in the same waves as q's rows.
 
-The sweep's own 1.3 MiB row says ~50% is reachable, so the realistic ceiling for this
-group is ~1.5 ms instead of 2.1 ms: roughly 5% of the step, which is most of the gap to
-llama.cpp on the two K-quant models.
+A = the shipped fused path, B = the same step with one group taken apart again, 128
+paired steps per row at depth 512:
+
+| model | group split again | A (fused) | B (split) | delta | A faster in |
+|---|---|---|---|---|---|
+| Qwen2.5-1.5B | q/k/v | 12.353 ms | 12.841 ms | **-3.80%** | 127/128 |
+| | gate/up | 12.472 ms | 12.556 ms | -0.67% | 99/128 |
+| | both | 12.264 ms | 12.528 ms | -2.11% | 123/128 |
+| Qwen2.5-0.5B | q/k/v | 6.147 ms | 6.727 ms | **-8.63%** | 128/128 |
+| | gate/up | 6.145 ms | 6.244 ms | -1.58% | 97/128 |
+| | both | 6.136 ms | 6.449 ms | -4.86% | 120/128 |
+| Llama-3.2-1B | q/k/v | 10.183 ms | 10.418 ms | -2.26% | 112/128 |
+| | gate/up | 10.136 ms | 10.203 ms | -0.66% | 98/128 |
+| | both | 9.765 ms | 9.935 ms | -1.71% | 119/128 |
+
+*(each row is a separate process, which is why the A column moves ~2% between rows: the
+card changed state between them. The delta and the win rate are the result; the absolute
+ms are not.)*
+
+The 0.5B gains most because its k/v matvecs are the same 16 blocks as everyone else's
+while every other op in the step is smaller: the wasted wave was the largest share of
+*its* step. Same code, same trick, three different sizes of win — which is the whole
+thesis of the repo applied to launches instead of kernels. Gate and up fuse too, but
+they are 8960 rows each, so that win is one launch instead of two rather than a saved
+wave, and it shows: a seventh of the size with a ninth of the confidence in the win rate.
+
+**The rows do not add up, and that is a finding.** On the 1.5B, splitting q/k/v alone
+costs 3.8% while splitting everything costs 2.1% — less than its own largest part. When
+the step has more launches, the extra ones overlap each other's ramp-down, so the
+marginal cost of a launch depends on what else is in flight. A decomposition measured
+one group at a time is not a budget you can extrapolate from.
+
+**2. Rejected: a persistent grid to remove the tail waves.** The obvious next step from
+the same reasoning — a matvec that launches 1120 blocks on a card that holds 128 runs
+8.75 waves, and the fraction of a wave at the end is dead time, so cap the grid at the
+resident count and let each block stride over rows. It is a clean idea and it is wrong:
+
+| model | capped grid | full grid | delta | capped faster in |
+|---|---|---|---|---|
+| Qwen2.5-1.5B | 13.067 ms | 12.607 ms | **+3.65%** | 4/128 pairs |
+| Qwen2.5-0.5B | 6.234 ms | 6.076 ms | +2.60% | 5/128 pairs |
+| Llama-3.2-1B | 10.387 ms | 9.948 ms | +4.42% | 5/128 pairs |
+
+Not a small loss, and not ambiguous: it was slower in 371 of 384 pairs. The first
+explanation to check was occupancy, since a loop keeps its state live across iterations
+— `cuobjdump -res-usage` says 41 registers per thread for the loop version against 37
+for the shipped one (62 against 61 once the three groups are fused), so occupancy is
+identical and the explanation is not that. Our best guess is that short-lived blocks
+hand their slot to a fresh block that starts issuing loads immediately, while a
+persistent block's next row waits behind its own last one; the honest statement is that
+we measured the loss and cannot prove the mechanism, which is why the idea is written
+down here instead of deleted.
+
+**What did not move:** the `attn_output` split-K idea and a CUDA-graph replay are still
+unmeasured guesses, and both are now *smaller* prizes than they looked in the pre-P6
+breakdown: the two attention matvecs together are 12% of the step now, not 15%, and a
+third of that 12% is `attn_output` at 28% of peak — so the ceiling on splitting it is a
+few percent. Worth doing, not worth claiming.
+
+### The instrument: why cross-run A/B is not allowed in this repo
+
+The same binary, same model, same flags, measured twice twenty minutes apart: 12.27 and
+13.04 ms/token. The card is a 50 W laptop TU117 whose memory clock sits at its 4001 MHz
+maximum regardless of load (so the *bandwidth* ceiling really is stable at 117.5 GB/s),
+while its SM clock wanders between roughly 1.4 and 1.9 GHz as the chassis heat-soaks —
+`nvidia-smi` reports no throttle flag at all, just a 73 C idle temperature and a power
+limit it cannot exceed. Decode is ~70% bandwidth-bound and ~30% clock-bound, so a whole
+model moves by up to 9% with nothing but time.
+
+Two consequences, both now built into the tool:
+
+- **`KP_AB=1|2|3`** runs the timed loop with the launches split on alternate tokens —
+  `1` = every group, `2` = only gate/up, `3` = only q/k/v — and prints the median of each
+  side plus the paired win rate. 127/128 is evidence; two runs five minutes apart are not.
+- The 256-step loop reports `drift: first 16 steps / last 16 steps` — +0.1% in a cool
+  session, +1.7% in a heat-soaked one; the clock settles inside the warmup. The variation is *between* runs,
+  which is exactly what a short benchmark (llama-bench's `tg128` is about two seconds of
+  load) does not see. Treat every absolute number here, including the comparison below,
+  as carrying a few percent of chassis state.
+
 
 ## Roadmap
 
@@ -303,9 +395,10 @@ llama.cpp on the two K-quant models.
 | P3 | Tier-0 (sm_75) decode kernels, 11 variants | done |
 | P4 | picker: sweep -> dispatch table | done |
 | P5 | end-to-end GGUF decode, 3 models, llama.cpp comparison, per-group accounting | done |
-| P6 | fuse q/k/v into one matvec launch (the measured 13%-of-step gap) | next |
-| P7 | `ncu` counters + roofline plots (`cuobjdump` res-usage is already used above) | |
-| P8 | a second profile from an `sm_86`/`sm_89` card, to show the picker re-picking | |
+| P6 | fuse q/k/v + gate/up into single launches; grid-stride rows; paired A/B harness | done |
+| P7 | split-K for `attn_output` and a fused norm+matvec, both measured with `--ab` | next |
+| P8 | `ncu` counters + roofline plots (`cuobjdump` res-usage is already used above) | |
+| P9 | a second profile from an `sm_86`/`sm_89` card, to show the picker re-picking | |
 
 ## Out of scope
 

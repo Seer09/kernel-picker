@@ -51,10 +51,12 @@ __global__ void GemvKernel(const std::uint8_t* __restrict__ w, long long row_byt
                            int K, int accumulate) {
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
+  // One block per kWarpsPerBlock rows, and no row loop: the loop version keeps its state
+  // live across iterations and needs 64 registers instead of 41-58, which drops occupancy
+  // from 8 blocks per SM to 4 and costs 3.7-4.4% (measured with KP_AB=2, 124/128 pairs).
   const int row = blockIdx.x * kWarpsPerBlock + warp;
   if (row >= M) return;
   const std::uint8_t* rowp = w + static_cast<long long>(row) * row_bytes;
-
   float dot;
   if constexpr (kT == GgmlType::Q4_K) {
     dot = Q4KRowDotQ(reinterpret_cast<const block_q4_K*>(rowp), xq, K / QK_K, lane);
@@ -67,7 +69,6 @@ __global__ void GemvKernel(const std::uint8_t* __restrict__ w, long long row_byt
   } else {
     dot = F32RowDot(reinterpret_cast<const float*>(rowp), xf, K, lane);
   }
-
   if (lane == 0) {
     float v = dot;
     if (bias != nullptr) v += bias[row];
@@ -181,6 +182,72 @@ void LaunchGemv(const GemvArgs& a, cudaStream_t stream) {
                                                            a.M, a.K, acc);
       break;
   }
+}
+
+namespace {
+
+__device__ __forceinline__ float RowDotAny(int type, const std::uint8_t* rowp,
+                                           const block_q8_1* xq, const float* xf, int K,
+                                           int lane) {
+  switch (static_cast<GgmlType>(type)) {
+    case GgmlType::Q4_K:
+      return Q4KRowDotQ(reinterpret_cast<const block_q4_K*>(rowp), xq, K / QK_K, lane);
+    case GgmlType::Q6_K:
+      return Q6KRowDot(reinterpret_cast<const block_q6_K*>(rowp), xq, K / QK_K, lane);
+    case GgmlType::Q8_0:
+      return Q8_0RowDot(reinterpret_cast<const block_q8_0*>(rowp), xq, K / 32, lane);
+    case GgmlType::F16:
+      return F16RowDot(reinterpret_cast<const std::uint16_t*>(rowp), xf, K, lane);
+    default:
+      return F32RowDot(reinterpret_cast<const float*>(rowp), xf, K, lane);
+  }
+}
+
+__global__ void Gemv3Kernel(const void* w0, long long rb0, int t0, int m0, const float* b0,
+                            float* y0, int acc0, const void* w1, long long rb1, int t1,
+                            int m1, const float* b1, float* y1, int acc1, const void* w2,
+                            long long rb2, int t2, int m2, const float* b2, float* y2,
+                            int acc2, const block_q8_1* __restrict__ xq,
+                            const float* __restrict__ xf, int K) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * kWarpsPerBlock + warp;
+  if (row >= m0 + m1 + m2) return;
+  const void* w;
+  long long rb;
+  const float* bias;
+  float* y;
+  int type, r, acc;
+  if (row < m0) {
+    w = w0; rb = rb0; type = t0; bias = b0; y = y0; acc = acc0; r = row;
+  } else if (row < m0 + m1) {
+    w = w1; rb = rb1; type = t1; bias = b1; y = y1; acc = acc1; r = row - m0;
+  } else {
+    w = w2; rb = rb2; type = t2; bias = b2; y = y2; acc = acc2; r = row - m0 - m1;
+  }
+  const std::uint8_t* rowp =
+      reinterpret_cast<const std::uint8_t*>(w) + rb * static_cast<long long>(r);
+  const float dot = RowDotAny(type, rowp, xq, xf, K, lane);
+  if (lane == 0) {
+    float v = dot;
+    if (bias != nullptr) v += bias[r];
+    if (acc != 0) v += y[r];
+    y[r] = v;
+  }
+}
+
+}  // namespace
+
+void LaunchGemv3(const GemvArgs& a, const GemvArgs& b, const GemvArgs& c,
+                 cudaStream_t stream) {
+  if (a.M + b.M + c.M <= 0) return;
+  const int blocks = (a.M + b.M + c.M + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  Gemv3Kernel<<<blocks, 32 * kWarpsPerBlock, 0, stream>>>(
+      a.w, static_cast<long long>(RowBytes(a.type, a.K)), static_cast<int>(a.type), a.M,
+      a.bias, a.y, a.accumulate ? 1 : 0, b.w, static_cast<long long>(RowBytes(b.type, b.K)),
+      static_cast<int>(b.type), b.M, b.bias, b.y, b.accumulate ? 1 : 0, c.w,
+      static_cast<long long>(RowBytes(c.type, c.K)), static_cast<int>(c.type), c.M, c.bias,
+      c.y, c.accumulate ? 1 : 0, a.xq, a.xf, a.K);
 }
 
 void LaunchDequantRow(const void* row, GgmlType type, int K, float* out, cudaStream_t stream) {

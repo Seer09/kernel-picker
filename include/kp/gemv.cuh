@@ -21,6 +21,14 @@ struct GemvArgs {
 };
 
 void LaunchGemv(const GemvArgs& a, cudaStream_t stream);
+
+// Three independent matvecs over the same activation in one launch. Decode groups
+// q/k/v (or gate/up) this way: the small members of the group are 16-block grids
+// that cannot fill the card on their own, and fusing lets them ride behind the big
+// member's rows in the same waves instead of costing a tail wave each.
+// All three must share xq/xf and K; each keeps its own weights, type, bias and output.
+void LaunchGemv3(const GemvArgs& a, const GemvArgs& b, const GemvArgs& c, cudaStream_t stream);
+
 void LaunchQuantize(const float* x, block_q8_1* out, int k, cudaStream_t stream);
 void LaunchDequantRow(const void* row, GgmlType type, int K, float* out, cudaStream_t stream);
 
