@@ -21,8 +21,11 @@ struct block_q4_K {
 };
 static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 bytes");
 
-// q8_1: used for the activation vector. `s` is the block's scaled sum, which
-// lets the matvec fold the Q4_K minimum term into a single multiply.
+// q8_1: the activation vector, in llama.cpp's layout so a row of weights can be
+// checked against its reference without repacking. `s` is the block's scaled sum
+// (d * sum(qs)); it is written for that compatibility and nothing here reads it --
+// the row dots fold the Q4_K minimum term per block instead, one multiply per 32
+// weights, which keeps the inner loop a straight dp4a chain.
 struct block_q8_1 {
   uint16_t d;  // fp16: scale
   uint16_t s;  // fp16: d * sum(qs)
