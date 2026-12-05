@@ -62,7 +62,6 @@ __device__ __forceinline__ void QuantizeBlock(const float* __restrict__ x,
   const int base = b * QK8 + lane;
   const float y = x[base] * rms * w[base];
   float amax = fabsf(y);
-  int sq = 0;
   float q = 0.0f;
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1)

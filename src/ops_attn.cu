@@ -21,7 +21,6 @@ namespace {
 // the SMs for one token.
 // =======================================================================
 
-constexpr int kMaxPer = 8;  // head_dim / 32 must stay <= 8
 
 uint16_t QuantHalfBits(float f) { return FloatToHalfBits(f); }
 
@@ -77,7 +76,7 @@ __global__ void AttnGqa_Warp(const float* __restrict__ q, const uint16_t* __rest
     qv[i] = q[base + i];
     acc[i] = 0.0f;
   }
-  float m = -INFINITY, l = 0.0f;
+  float m = kNegMax, l = 0.0f;
   AttnRange<PER>(kc, vc, kv_head, seq, hd, lane, 0, seq, scale, &m, &l, acc, qv);
   const float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
 #pragma unroll
@@ -103,7 +102,7 @@ __global__ void AttnGqa_Split(const float* __restrict__ q, const uint16_t* __res
     qv[i] = q[base + i];
     acc[i] = 0.0f;
   }
-  float m = -INFINITY, l = 0.0f;
+  float m = kNegMax, l = 0.0f;
   AttnRange<PER>(kc, vc, kv_head, seq, hd, lane, t0, t1, scale, &m, &l, acc, qv);
   float* dst = part + (static_cast<long long>(head) * nsplit + sp) * (hd + 2);
   if (lane == 0) {
@@ -124,7 +123,7 @@ __global__ void AttnGqa_Combine(const float* __restrict__ part, float* __restric
   float acc[PER];
 #pragma unroll
   for (int i = 0; i < PER; ++i) acc[i] = 0.0f;
-  float m = -INFINITY, l = 0.0f;
+  float m = kNegMax, l = 0.0f;
   for (int sp = 0; sp < nsplit; ++sp) {
     const float* src = part + (static_cast<long long>(head) * nsplit + sp) * (hd + 2);
     const float m_p = src[0];

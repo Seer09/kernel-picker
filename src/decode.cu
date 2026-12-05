@@ -1,4 +1,5 @@
 #include "kp/api.cuh"
+#include "kp/common.cuh"
 #include "kp/gemv.cuh"
 #include "kp/gguf.cuh"
 #include "kp/kquant.cuh"
@@ -140,7 +141,7 @@ __global__ void AttnSplitKernel(const float* __restrict__ q, const std::uint16_t
   float acc[SLOTS];
 #pragma unroll
   for (int i = 0; i < SLOTS; ++i) acc[i] = 0.0f;
-  float m = -INFINITY, l = 0.0f;
+  float m = kNegMax, l = 0.0f;
   for (int t = t0; t < t1; ++t)
     OnlineStepDec<SLOTS>(qh, kb + static_cast<long long>(t) * hd,
                          vb + static_cast<long long>(t) * hd, scale, &m, &l, acc, lane);
@@ -160,7 +161,7 @@ __global__ void AttnCombineKernel(const float* __restrict__ part, float* __restr
   const int idx = threadIdx.x;
   if (idx >= hd) return;
   const float* base = part + static_cast<long long>(h) * nsplit * (hd + 2);
-  float mx = -INFINITY;
+  float mx = kNegMax;
   for (int sp = 0; sp < nsplit; ++sp) mx = fmaxf(mx, base[sp * (hd + 2)]);
   float sum = 0.0f, a = 0.0f;
   for (int sp = 0; sp < nsplit; ++sp) {
@@ -207,7 +208,7 @@ __global__ void ArgMaxPartKernel(const float* __restrict__ v, int n, float* best
   __shared__ float sv[256];
   __shared__ int si[256];
   const int b = blockIdx.x;
-  float mv = -INFINITY;
+  float mv = kNegMax;
   int mi = 0;
   for (int i = b * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
     if (v[i] > mv) {
@@ -233,7 +234,7 @@ __global__ void ArgMaxPartKernel(const float* __restrict__ v, int n, float* best
 
 __global__ void ArgMaxFinalKernel(const float* __restrict__ best, const int* __restrict__ bidx,
                                   int n, int* tok) {
-  float mv = -INFINITY;
+  float mv = kNegMax;
   int mi = 0;
   for (int i = 0; i < n; ++i) {
     if (best[i] > mv) {
@@ -270,7 +271,6 @@ struct Runner {
   bool Upload();
   bool CheckShapes() const;
   int SelfCheck();
-  int Run(int ctx, int steps, int warmup, int prefill);
 };
 
 bool Runner::Load(const char* path) {

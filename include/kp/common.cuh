@@ -18,6 +18,11 @@
 
 namespace kp {
 
+// The online-softmax accumulators start here rather than at -INFINITY: nvcc expands
+// INFINITY into an expression of its own that then trips warning #221, and -FLT_MAX
+// behaves identically for a running max, since the first key seen replaces it.
+constexpr float kNegMax = -3.402823466e+38f;  // -FLT_MAX
+
 // GPU wall time via CUDA events.
 class GpuTimer {
  public:
