@@ -44,6 +44,8 @@ function of how many bytes the op moves. That is the point of the method below.
 
 `build.ps1` pins the MSVC toolset to **14.44**. This is not optional: CUDA 13.0
 hard-errors on `_MSC_VER >= 1950`, which is what the default 14.51 toolset reports.
+A from-scratch `-Clean` build on that combination is warning-free (nvcc and MSVC), which
+is what the last commit before P6 was for.
 See [TOOLCHAIN.md](TOOLCHAIN.md).
 
 ## Use
