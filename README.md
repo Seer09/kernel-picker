@@ -426,8 +426,8 @@ requiring cuDNN or CUDA PyTorch interop. `docs/` is a private, git-ignored scrat
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE). Use it, fork it, ship it inside a product; keep the
-notice and the patent grant.
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 Seer09. Use it,
+fork it, ship it inside a product; keep the notice and the patent grant.
 
 The GGUF reader and the Q4_K/Q6_K/Q8_0 block layouts follow the format that ggml defines,
 so files produced by that ecosystem load here unmodified. No code is shared with it, and
