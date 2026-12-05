@@ -632,7 +632,9 @@ int RunDecode(const char* model_path, int ctx, int steps, int warmup, int prefil
   auto step = [&](int pos) {
     EmbedRowKernel<<<1, 256>>>(static_cast<const std::uint8_t*>(r.embed.d), embed_rb,
                                r.embed.type, hid, tokd, x);
-    const int nsplit = std::min(kSplit, pos + 1);
+    // Splitting the KV range pays for itself only once there are enough positions to
+    // fill the card; below that the split partials cost more than the parallelism buys.
+    const int nsplit = std::min<int>(kSplit, std::max(1, (pos + 1) / 8));
     for (int L = 0; L < nlay; ++L) {
       const std::size_t b = static_cast<std::size_t>(kPer) * L;
       mark(b);

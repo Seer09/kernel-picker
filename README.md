@@ -170,24 +170,26 @@ never round-trips to the host inside the loop. One binary, no cuBLAS, no llama.c
 ```
 
 ```
-[decode] 12.30 ms/token  (p10 12.06  p90 12.48)  =  81.3 tok/s
-[decode] 80.3 GB/s moved  =  68.4% of the 117.5 GB/s measured ceiling
+[decode] 12.23 ms/token  (p10 11.96  p90 12.62)  =  81.8 tok/s
+[decode] 80.8 GB/s moved  =  68.8% of the 117.5 GB/s measured ceiling
 ```
 
 256 timed steps after 16 warmup steps, `--ctx 512`, greedy from token 1:
 
 | model | quant | weights | moved/token | ms/token | tok/s | GB/s | of peak |
 |---|---|---|---|---|---|---|---|
-| Qwen2.5-0.5B-Instruct | Q8_0 | 638.7 MiB | 502.2 MiB | 6.32 | **158.2** | 83.6 | **71.2%** |
-| Qwen2.5-1.5B-Instruct | Q4_K_M | 934.7 MiB | 938.1 MiB | 12.30 | 81.3 | 80.3 | 68.4% |
-| Llama-3.2-1B-Instruct | Q4_K_M | 762.8 MiB | 767.1 MiB | 9.72 | 102.9 | 83.0 | 70.7% |
-| Qwen2.5-1.5B, depth 512 | Q4_K_M | 934.7 MiB | 950.3 MiB | 12.90 | 77.5 | 77.6 | 66.1% |
+| Qwen2.5-0.5B-Instruct | Q8_0 | 638.7 MiB | 502.2 MiB | 6.33 | **157.9** | 83.5 | **71.1%** |
+| Qwen2.5-1.5B-Instruct | Q4_K_M | 934.7 MiB | 938.1 MiB | 12.23 | 81.8 | 80.8 | 68.8% |
+| Llama-3.2-1B-Instruct | Q4_K_M | 762.8 MiB | 767.1 MiB | 9.68 | 103.3 | 83.4 | 71.0% |
+| Qwen2.5-1.5B, depth 512 | Q4_K_M | 934.7 MiB | 950.3 MiB | 12.80 | 78.1 | 78.2 | 66.5% |
 
 `moved/token` is weights read plus the residual stream, activations and KV traffic —
 what the loop actually touches. It is smaller than the file for the 0.5B because that
 model carries both `token_embd.weight` and `output.weight` (138 MiB each) and only one is
 read per token. Starting at depth 512 costs 4.7% on the 1.5B, which is what the extra KV
-bytes say it should.
+bytes say it should. Clock drift across the 256 timed steps is +0.1% to +3.8% (first 16
+steps vs last 16), so a number from a cold process is at most ~4% optimistic — the probe
+ceiling is scored on the same terms.
 
 ### Against llama.cpp, same card, same files
 
@@ -196,12 +198,12 @@ card's owner (default build, no `-ngl`/`-c`). They are the target, not a straw m
 
 | model | kp tok/s | llama.cpp tg128 | kp / llama.cpp | implied llama.cpp GB/s |
 |---|---|---|---|---|
-| Qwen2.5-0.5B Q8_0 | 158.2 | 151.2 | **1.05x** | 79.5 |
-| Qwen2.5-1.5B Q4_K_M | 81.3 | 86.4 | 0.94x | 85.0 |
-| Llama-3.2-1B Q4_K_M | 102.9 | 112.6 | 0.91x | 90.2 |
+| Qwen2.5-0.5B Q8_0 | 157.9 | 151.2 | **1.04x** | 79.5 |
+| Qwen2.5-1.5B Q4_K_M | 81.8 | 86.4 | 0.95x | 85.0 |
+| Llama-3.2-1B Q4_K_M | 103.3 | 112.6 | 0.92x | 90.2 |
 
-The split is the interesting part: on **Q8_0 this loop is 5% faster than llama.cpp**, on
-the two K-quant files it is 6-9% slower. Q8_0 is the format whose row dot needs no
+The split is the interesting part: on **Q8_0 this loop is 4% faster than llama.cpp**, on
+the two K-quant files it is 5-8% slower. Q8_0 is the format whose row dot needs no
 super-block scale unpacking — one fp16 scale per 32 weights, straight `dp4a` — and kp
 already runs its largest instance at 97% of the measured ceiling. Q4_K/Q6_K is where
 llama.cpp's `vec_dot` and its q/k/v fusion earn their keep. That is the concrete gap left
@@ -213,29 +215,33 @@ CUDA events around each group of kernels, one step of the 1.5B (`KP_BREAKDOWN=1`
 
 | group | ms | % of step | MiB/token | achieved | of peak |
 |---|---|---|---|---|---|
-| ffn: gate + up + down | 7.948 | 58.3% | 668 | 88.1 GB/s | 75.0% |
-| lm_head + final norm + argmax | 1.683 | 12.3% | 183 | 113.8 GB/s | **96.8%** |
-| attention (KV read + softmax) | 1.222 | 9.0% | 1.1 | 0.9 GB/s | 0.8% |
-| attn q/k/v | 0.916 | 6.7% | 49 | 55.9 GB/s | 47.6% |
-| attn_output | 0.890 | 6.5% | 35 | 41.7 GB/s | 35.5% |
-| 2x RMSNorm + 2x quantise | 0.620 | 4.5% | 0.3 | — | — |
-| RoPE + KV append | 0.279 | 2.0% | 0.1 | — | — |
-| embedding row + launch gaps | 0.015 | 0.1% | — | — | — |
+| ffn: gate + up + down | 7.984 | 58.0% | 668 | 87.7 GB/s | 74.6% |
+| lm_head + final norm + argmax | 1.686 | 12.2% | 183 | 113.6 GB/s | **96.7%** |
+| attn q/k/v + attn_output | 2.111 | 15.3% | 84 | 41.8 GB/s | 35.5% |
+| attention (KV read + softmax) | 0.990 | 7.2% | 1.1 | 1.1 GB/s | 0.9% |
+| 2x RMSNorm + 2x quantise | 0.639 | 4.6% | 0.3 | — | — |
+| RoPE + KV append | 0.281 | 2.0% | 0.1 | — | — |
+| embedding row + launch gaps | 0.016 | 0.1% | — | — | — |
+
+*(one step, `KP_BREAKDOWN=1`. The 226 event records stretch that step from a 12.34 ms
+median to 13.78 ms (+12%) and the sub-millisecond rows vary ~30% between runs; the ffn,
+lm_head and attention rows are stable to a few percent.)*
 
 Three things this table says that a tok/s number cannot:
 
-1. **The thesis survives end-to-end.** Op size predicts the fraction of peak all the way
-   up: 0.8% for a 1 MiB attention, 35% for 35 MiB, 75% for 668 MiB, 97% for the 183 MiB
-   lm_head. The model-level 68% is the byte-weighted average of that same curve, so the
-   "you need a bigger op" lever applies to a whole model and not only to a kernel.
+1. **The thesis survives end-to-end.** Per-launch size predicts the fraction of peak all
+   the way up: 0.9% for a 1 MiB attention, 36% for the 1-3 MB attention matvecs, 75% for
+   the 7.7 MB ffn matvecs, **97% for the 183 MiB lm_head**. The model-level 69% is just
+   the byte-weighted average of that same curve, so the "you need a bigger op" lever
+   applies to a whole model and not only to a kernel.
 2. **Launch overhead is not the problem.** ~450 kernels per token (16 per layer), yet the
    embedding row plus every inter-kernel gap on the step is **0.1%** of the wall clock:
    the host runs ahead and the GPU never waits. A CUDA-graph replay of the step would buy
    ~nothing here — worth measuring before writing one, which is why it was measured.
-3. **Attention is 9% of the clock and 0.1% of the bytes.** It is pure latency: an
+3. **Attention is 7% of the clock and 0.1% of the bytes.** It is pure latency: an
    online-softmax chain over 40 KV positions across 12 heads x 16 splits sits at ~1% of
-   peak, and no bandwidth trick touches it. What matters is shortening the *chain*, not
-   the bytes.
+   peak, and no bandwidth trick touches it. Splitting the KV range less aggressively at
+   shallow depth was worth only 0.6%, which is the point — the bytes were never the cost.
 
 ### The bug that only fell out of the end-to-end check
 
@@ -267,15 +273,24 @@ test suite now, not a debugging aid.
   agree with the numpy reference; they are not required to agree with llama.cpp's own
   rounding order.
 
-### Known gap: the q/k/v group
+### Known gap: the attention matvecs
 
-`attn q/k/v` runs at 47.6% and `attn_output` at 35.5%, against 75-97% for the big
-matvecs, and together they are 13% of the step while moving 8.5% of the bytes. The 'k'
-and 'v' matvecs are only 128 rows on this model — 16 blocks of 8 warps, i.e. one block
-per SM, which cannot fill the card. llama.cpp fuses q/k/v into a single matvec launch.
-Doing the same here (one kernel, a row->tensor table, one activation read) is the next
-change to try, and the sweep already says what it should be worth: +6 points on 13% of
-the step.
+`attn q/k/v + attn_output` runs at **35.5%** of peak: 2.1 ms and 15% of the step to move
+8.9% of the bytes, against 75% for the ffn and 97% for the lm_head. Every op in that
+group is 1-3 MB, which is exactly the range where the sweep already measured 35-50%, so
+this is not a new disease — it is the size curve of the card, seen from inside a model.
+Two experiments, in order of expected value:
+
+1. **Fuse q/k/v into one launch** (a row->tensor table, one activation read, one grid of
+   1792+ rows instead of three launches of 1536/128/128). The k and v matvecs are 16
+   blocks today — one per SM — which cannot fill the card; fused, they ride behind the q
+   rows in the same wave.
+2. **Split K for `attn_output`** (1536x1536): 4 partial blocks per row plus a small
+   reduce, doubling the block count and cutting the tail.
+
+The sweep's own 1.3 MiB row says ~50% is reachable, so the realistic ceiling for this
+group is ~1.5 ms instead of 2.1 ms: roughly 5% of the step, which is most of the gap to
+llama.cpp on the two K-quant models.
 
 ## Roadmap
 
