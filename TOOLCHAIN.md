@@ -40,13 +40,7 @@ why it is the right reference tier:
 CUDA 13.0 puts runtime DLLs under `CUDA/v13.0/bin/x64/` (not `bin/` as in 12.x).
 That directory is on `PATH`, so the vendor baseline links and runs without extra setup.
 
-## 4. Everything stays on the D: drive
-
-`build.ps1` points `TMP`/`TEMP` at `<repo>/.tmp` for the build process. This keeps
-nvcc's `tmpxft_*` intermediates off `C:` and on `D:`, and avoids failures when the
-system temp directory is restricted.
-
-## 5. Python is for plots only
+## 4. Python is for plots only
 
 There is no CUDA-enabled PyTorch for Python 3.14 here (the installed build is
 `2.15.0+cpu`), so the measurement path has no Python dependency. Python is used only to
